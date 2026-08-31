@@ -7,7 +7,7 @@
 
 ## 仓库说明
 
-本仓库按实验日期整理 QST 无人车相关代码，包含 **STM32F103 底盘控制** 与 **Hi3861 物联网模块** 两部分实验。源码以 `.md` 文件存档，使用时复制到对应工程目录并改回 `.c` / `.h` / `.gn` 即可编译。
+本仓库按实验日期整理 QST 无人车相关代码，包含 **STM32F103 底盘控制** 与 **Hi3861 物联网模块** 两部分实验。早期实验以 `.md` 文件存档，使用时复制到对应工程目录并改回 `.c` / `.h` / `.gn`；自 `9.0_Ap3216c` 起也可直接放在 OpenHarmony 工程 `applications/sample/wifi-iot/app/` 下编译。
 
 ---
 
@@ -35,19 +35,23 @@ studious-octo-spork/
 │       ├── main.c.md
 │       ├── encode.c.md
 │       └── control_system.c.md
-└── 8.28/                                  # 08.28 OpenHarmony 系统驱动实验
-    ├── OpenHarmony系统驱动实验-OLED显示字符串/
-    │   ├── I2c_Ssd1306.c.md
-    │   └── BUILD.gn.md
-    ├── OpenHarmony系统驱动实验-SHT20温湿度传感器采集/
-    │   └── 8.0_Sht20/
-    │       ├── Sht20.c.md
-    │       ├── BUILD.gn.md
-    │       ├── include/hal_bsp_sht20.h.md
-    │       └── src/hal_bsp_sht20.c.md
-    └── OpenHarmony系统驱动实验-UART实现信息收发/
-        ├── Uart.c.md
-        └── BUILD.gn.md
+├── 8.28/                                  # 08.28 OpenHarmony 系统驱动实验
+│   ├── OpenHarmony系统驱动实验-OLED显示字符串/
+│   │   ├── I2c_Ssd1306.c.md
+│   │   └── BUILD.gn.md
+│   ├── OpenHarmony系统驱动实验-SHT20温湿度传感器采集/
+│   │   └── 8.0_Sht20/
+│   │       ├── Sht20.c.md
+│   │       ├── BUILD.gn.md
+│   │       ├── include/hal_bsp_sht20.h.md
+│   │       └── src/hal_bsp_sht20.c.md
+│   └── OpenHarmony系统驱动实验-UART实现信息收发/
+│       ├── Uart.c.md
+│       └── BUILD.gn.md
+└── applications/sample/wifi-iot/app/      # Hi3861 可直接编译的工程代码
+    ├── 2.0_TCRT_Timer/                    # 08.31：TCRT 红外对管双定时器
+    ├── 9.0_Ap3216c/                       # 08.31：AP3216C 光照 + UART/OLED/灯控
+    └── 10.0_Car_Multi/                    # 08.31：小车多线程总控
 ```
 
 ---
@@ -62,6 +66,9 @@ studious-octo-spork/
 | 08.27 | [`8.27/Hi3861/`](8.27/Hi3861/) | Hi3861 | HC-SR04 超声波测距 |
 | 08.27 | [`8.27/STEM32/`](8.27/STEM32/) | STM32 | 编码器测速 + 增量式 PID 前进后退 |
 | 08.28 | [`8.28/`](8.28/) | Hi3861 | OLED 显示、SHT20 温湿度、UART 收发 |
+| 08.31 | [`2.0_TCRT_Timer/`](applications/sample/wifi-iot/app/2.0_TCRT_Timer/) | Hi3861 | TCRT5000 红外对管 + 双定时器 |
+| 08.31 | [`9.0_Ap3216c/`](applications/sample/wifi-iot/app/9.0_Ap3216c/) | Hi3861 | AP3216C 光照采集 + UART/OLED/自动灯控 |
+| 08.31 | [`10.0_Car_Multi/`](applications/sample/wifi-iot/app/10.0_Car_Multi/) | Hi3861 | 小车多线程总控；天黑经 UART 触发 WS2812 |
 | — | [`Linux_command.md`](Linux_command.md) | — | Linux 终端常用快捷键 |
 
 ---
@@ -284,6 +291,109 @@ SG90 舵机信号线接 **GPIO2**，通过软件延时产生 20 ms 周期 PWM �
 
 ---
 
+## 08.31 — Hi3861 工程实验（当天提交）
+
+当天在 OpenHarmony 工程 `applications/sample/wifi-iot/app/` 下新增 / 完善三组可编译实验。
+
+### 2.0 TCRT 红外对管双定时器
+
+**目录：** [`applications/sample/wifi-iot/app/2.0_TCRT_Timer/`](applications/sample/wifi-iot/app/2.0_TCRT_Timer/)
+
+| 文件 | 作用 |
+|------|------|
+| `TCRT.c` | GPIO 输入 + 双周期定时器 |
+| `BUILD.gn` | 静态库 `TCRT` |
+
+**硬件：**
+
+- 左红外：GPIO13（输入）
+- 右红外：GPIO14（输入）
+- 低电平判定为黑线（`left/right black`），高电平为白（`white`）
+
+**定时器：**
+
+| 定时器 | 周期 | 行为 |
+|--------|------|------|
+| Timer1 | 3 s | 打印 `hello QST` |
+| Timer2 | 2 s | 调用 `get_tcrt5000_value()` 扫描左右红外 |
+
+入口：`APP_FEATURE_INIT(TCRT)`
+
+---
+
+### 9.0 AP3216C 光照采集 + 自动灯控
+
+**目录：** [`applications/sample/wifi-iot/app/9.0_Ap3216c/`](applications/sample/wifi-iot/app/9.0_Ap3216c/)
+
+在 AP3216C 三合一传感器基础上整合 UART、OLED 与 GPIO 灯控，实现「天黑开灯、天亮关灯」。
+
+| 文件 | 作用 |
+|------|------|
+| `Ap3216c.c` | 主逻辑：读 ALS、串口上报、OLED 显示、灯控 |
+| `src/hal_bsp_ap3216c.c` | AP3216C I2C 驱动 |
+| `src/hal_bsp_ssd1306.c` | OLED 驱动（与传感器共用 I2C0） |
+| `BUILD.gn` | 静态库 `Ap3216c` |
+
+| 模块 | 说明 |
+|------|------|
+| 传感器 | 每秒读取 IR / ALS / PS，以 ALS 作为光照判断 |
+| 串口 | UART1，**9600**，输出 `ALS/IR/PS` 与灯状态 |
+| OLED | 显示 `ALS` 数值与 `DARK` / `BRIGHT` |
+| 灯控 | `ALS < 100` 时 GPIO11/12/14 全亮；`>= 100` 时全灭 |
+
+- I2C0：GPIO9 SCL、GPIO10 SDA（AP3216C `0x3C` + OLED `0x78`）
+- UART1：GPIO0 TX、GPIO1 RX，9600
+- LED：GPIO11、GPIO12、GPIO14
+
+入口：`APP_FEATURE_INIT(i2c_ap3216c_demo)`
+
+---
+
+### 10.0 小车多线程总控（天黑触发 WS2812）
+
+**目录：** [`applications/sample/wifi-iot/app/10.0_Car_Multi/`](applications/sample/wifi-iot/app/10.0_Car_Multi/)
+
+把巡线、超声波、温湿度、光感、OLED、板载灯与车身 WS2812 串到同一套多线程框架里。当前 `app/BUILD.gn` 默认启用的是本实验：`"10.0_Car_Multi:Car"`。
+
+| 文件 | 作用 |
+|------|------|
+| `Car.c` | 多线程总控主逻辑 |
+| `src/hal_bsp_*.c` | AP3216C / SHT20 / SSD1306 驱动 |
+| `BUILD.gn` | 静态库 `Car` |
+
+**引脚规划：**
+
+| 引脚 | 功能 |
+|------|------|
+| GPIO2 | SG90 舵机 |
+| GPIO7 / 8 | HC-SR04 Trig / Echo |
+| GPIO9 / 10 | I2C0（OLED + SHT20 + AP3216C） |
+| GPIO0 / 1 | UART1 **115200** → STM32（发 `HELLO` 点亮车身 WS2812） |
+| GPIO13 | TCRT 左巡线 |
+| GPIO11 / 12 / 14 | 板载 LED（GPIO14 与右巡线复用，开灯时右巡线不可靠） |
+
+**线程：**
+
+| 线程 | 职责 |
+|------|------|
+| `ThreadTcrt` | 读左右红外 |
+| `ThreadHcsr04` | 超声波测距 |
+| `ThreadSht20` | 温湿度 |
+| `ThreadAp3216c` | 读 ALS；天黑亮板载灯，并向 STM32 发 `HELLO` 触发 WS2812 |
+| `ThreadOled` | OLED 显示巡线 / ALS 等状态 |
+| `ThreadUart` | 调试口 `printf` 汇总状态（避免往 UART1 狂发误触车灯） |
+
+**灯控要点：**
+
+- 阈值仍为 `ALS_DARK_THRESHOLD = 100`
+- 天黑：板载 GPIO 灯闪烁；刚变天黑立即发一次 `HELLO`，持续天黑约每 3 s 再触发一轮跑马灯
+- 天亮：板载灯灭
+- 与 STM32 通信波特率须为 **115200**（对齐 08.25 炫彩灯协议）
+
+入口：`APP_FEATURE_INIT(CarEntry)`（以源码中实际入口宏名为准）
+
+---
+
 ## Linux_command.md
 
 **文件：** [`Linux_command.md`](Linux_command.md)
@@ -304,12 +414,15 @@ OpenHarmony / 嵌入式开发环境中常用的 Linux 命令行笔记，包括�
 | 底盘主控 | STM32F103 | Keil MDK，72 MHz |
 | 物联网模块 | Hi3861 | OpenHarmony LiteOS，CMSIS-RTOS2 |
 | 舵机 | SG90 | GPIO2 软件 PWM |
-| 灯带 | WS2812 × 2 | PC13（前）、PC14（后） |
+| 灯带 | WS2812 × 2 | PC13（前）、PC14（后）；Hi3861 经 UART 发 `HELLO` 触发 |
 | 超声波 | HC-SR04 | GPIO7 Trig、GPIO8 Echo |
 | 编码器 | TIM2 / TIM3 | PA0/PA1、PA6/PA7 |
-| OLED | SSD1306 | I2C |
+| 红外巡线 | TCRT5000 | GPIO13 / GPIO14 |
+| OLED | SSD1306 | I2C0，地址 `0x78` |
 | 温湿度 | SHT20 | I2C0，GPIO9 SCL、GPIO10 SDA |
-| 串口 | UART1 | GPIO0 TX、GPIO1 RX，9600 |
+| 三合一光感 | AP3216C | I2C0，地址 `0x3C`，读 ALS 控灯 |
+| 串口 | UART1 | GPIO0 TX、GPIO1 RX；9.0 用 9600，10.0 对接 STM32 用 115200 |
+| 灯控 GPIO | GPIO11 / 12 / 14 | 天黑亮、天亮灭 |
 
 ---
 
@@ -321,11 +434,15 @@ OpenHarmony / 嵌入式开发环境中常用的 Linux 命令行笔记，包括�
    git clone https://github.com/TDT-cloud/studious-octo-spork.git
    ```
 
-2. 将需要的 `.md` 源码复制到 QST 官方工程对应目录，改扩展名为 `.c` / `.h` / `.gn`
+2. 使用方式二选一：
+   - `.md` 笔记：复制到 QST 官方工程对应目录，改扩展名为 `.c` / `.h` / `.gn`
+   - `2.0` / `9.0` / `10.0`：已在 OpenHarmony 工程 `app/` 目录下，在 `app/BUILD.gn` 的 `features` 中只启用对应一项后编译
 
 3. 编译烧录：
    - STM32 → Keil 编译，SWD 下载，串口 **115200** 查看日志
-   - Hi3861 → DevEco Device Tool 编译烧录
+   - Hi3861 → `python3 build.py wifiiot` 或 DevEco Device Tool
+     - 单独跑 9.0 看光照串口日志：波特率 **9600**
+     - 跑 10.0 对接车身灯：Hi3861↔STM32 波特率 **115200**
 
 ---
 
@@ -337,6 +454,9 @@ OpenHarmony / 嵌入式开发环境中常用的 Linux 命令行笔记，包括�
 | 2026-08-26 | 上传 `8.26/` 目录（Hi3861 + STEM32 实验代码） |
 | 2026-08-27 | 上传 `8.27/` 目录（HC-SR04 测距 + 编码器 PID 前进后退） |
 | 2026-08-28 | 上传 `8.28/` 目录（OLED、SHT20、UART） |
+| 2026-08-31 | 新增 `9.0_Ap3216c`（光照采集 + UART/OLED/自动灯控） |
+| 2026-08-31 | 完成 `2.0_TCRT_Timer`（红外对管双定时器） |
+| 2026-08-31 | 新增 `10.0_Car_Multi`（多线程总控；天黑经 UART 触发 WS2812） |
 
 ---
 
