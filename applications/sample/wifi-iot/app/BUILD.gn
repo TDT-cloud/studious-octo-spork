@@ -12,5 +12,6 @@ lite_component("app") {
         #"10.0_Car_Multi:Car",
         #"12.0_UART_Correspondence:correspondence",
         "0.0_Desk_Edge:DeskEdge",
+        #"0.1_Ble_Control:BleControl",   /* 等会再做 */
     ]
 }

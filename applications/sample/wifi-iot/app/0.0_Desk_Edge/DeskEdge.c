@@ -9,47 +9,34 @@
 #include "hi_time.h"
 
 /*
- * 0.0 桌边巡航：
- *   缓慢连续直行 → 红外遇边立刻停车 → 倒退一点 → 原地右转约 90° → 再直行 …
- *   总运行 30s 后停车。
- *
- * 传感器：TCRT5000 左右（GPIO13 / GPIO14），朝下判悬空。
- * 电机：UART2 → STM32（目标速度帧；PID 在 STM32 侧）。
- *
- * 判边：任一侧读到「黑」(低电平) 视为悬空。若桌面/悬空电平相反，改 EDGE_IS_BLACK。
+ * 0.0 桌边巡航（约 60×60cm）：
+ *   红外优先级最高 → 遇边立刻持续停车 → 刹稳后再慢速倒车 → 右转 → 确认安全 → 再直行。
+ *   总运行 30s。
  */
 
 #define PIN_TCRT_L       WIFI_IOT_IO_NAME_GPIO_13
 #define PIN_TCRT_R       WIFI_IOT_IO_NAME_GPIO_14
 
-#define RUN_TOTAL_US     (30U * 1000U * 1000U) /* 总运行 30s */
-#define POLL_US          (2U * 1000U)          /* 2ms 扫红外 */
-#define BACK_MAX_US      (2500U * 1000U)       /* 后退直到离开桌边，最长 */
-#define BACK_EXTRA_US    (2000U * 1000U)       /* 离开桌边后再多退 */
-#define EMERGENCY_BACK_US (250U * 1000U)       /* 遇边先急退，防止冲出桌面 */
-#define TURN_US          (350U * 1000U)        /* 右转约 90° */
-#define STOP_GAP_US      (80U * 1000U)         /* 换向短停 */
+#define RUN_TOTAL_US      (30U * 1000U * 1000U)
+#define POLL_US           (500U)                /* 0.5ms，前进环用 hi_udelay */
+#define STOP_HOLD_US      (400U * 1000U)
+#define BACK_MAX_US       (1500U * 1000U)
+#define BACK_EXTRA_US     (400U * 1000U)
+#define WAIT_DESK_MAX_US  (2000U * 1000U)
+#define TURN_US           (750U * 1000U)        /* 原地右转时长，偏大减小、不够再加大 */
+#define STOP_GAP_US       (100U * 1000U)
 
-/*
- * 朝下红外只有探头悬空才跳变，车速快会冲出一段才停住。
- * 前进降速 + 遇边立刻急退。左右接反用 SWAP_LR。
- */
-#define FORWARD_SPD      40                    /* 降速，缩短制动距离 */
-#define FORWARD_TRIM     20
-#define SWAP_LR          1
-#define BACK_SPD         70
-#define EMERGENCY_BACK_SPD 100                 /* 急退速度 */
-#define TURN_SPD         40
+/* 前进/倒车同速；DRIVE_TRIM 使左轮略快 */
+#define DRIVE_SPD         65
+#define DRIVE_TRIM        6                     /* 左 65 / 右 59 */
+#define SWAP_LR           1
+#define TURN_SPD          90                    /* 原地转：左正右反，速度翻倍 */
 
-/* 0：高电平=悬空 */
-#define EDGE_IS_BLACK    0
-
-/* 回到桌面需连续确认；前进遇边用原始电平一次即停 */
-#define SAFE_CONFIRM_CNT 2
+#define EDGE_IS_BLACK     0
+#define SAFE_CONFIRM_CNT  3
 
 uint8_t uart_sendbuf[20];
 static unsigned long g_t0;
-static int g_edge_hit;
 static int g_safe_hit;
 
 static int TimeUp(void)
@@ -106,23 +93,33 @@ void stm32motor_control(int motorA, int motorB)
     UartWrite(WIFI_IOT_UART_IDX_2, (unsigned char *)uart_sendbuf, 6);
 }
 
+static void GetDriveSpeeds(int *left, int *right)
+{
+    *left = DRIVE_SPD;
+    *right = DRIVE_SPD - DRIVE_TRIM;
+    if (*right < 40) {
+        *right = 40;
+    }
+}
+
 static void car_forward(void)
 {
-    int left = FORWARD_SPD;
-    int right = FORWARD_SPD - FORWARD_TRIM;
-    if (right < 5) {
-        right = 5;
-    }
-    /* 左快、右慢，抑制往左偏 */
+    int left;
+    int right;
+
+    GetDriveSpeeds(&left, &right);
     stm32motor_control(left, right);
 }
 
 static void car_back(void)
 {
-    stm32motor_control(-BACK_SPD, -BACK_SPD);
+    int left;
+    int right;
+
+    GetDriveSpeeds(&left, &right);
+    stm32motor_control(-left, -right);
 }
 
-/* 原地右转：左正右反 */
 static void car_spin_right(void)
 {
     stm32motor_control(TURN_SPD, -TURN_SPD);
@@ -154,47 +151,132 @@ static int ReadCliffRaw(void)
 
 static void EdgeStateReset(void)
 {
-    g_edge_hit = 0;
     g_safe_hit = 0;
 }
 
-/* 后退时：连续确认已回到桌面 */
 static int OnDeskStable(void)
 {
     if (ReadCliffRaw()) {
         g_safe_hit = 0;
-        g_edge_hit++;
     } else {
         g_safe_hit++;
-        g_edge_hit = 0;
     }
     return (g_safe_hit >= SAFE_CONFIRM_CNT);
 }
 
-/* 后退直到两侧都回到桌面，再多退一点；超时则停 */
-static void BackOffEdge(void)
+/* 遇边后持续停车，绝不倒车 */
+static void StopHoldAtEdge(void)
 {
     unsigned long t0 = hi_get_us();
 
+    while (!TimeUp() && (hi_get_us() - t0) < STOP_HOLD_US) {
+        car_stop();
+        hi_udelay(POLL_US);
+    }
+    printf("[0.0] hold done\r\n");
+}
+
+/* 刹稳后倒车到安全，再短距多退；结束后必须转弯 */
+static void BackOffEdge(void)
+{
+    unsigned long t0 = hi_get_us();
+    unsigned long extra0;
+
     EdgeStateReset();
-    printf("[0.0] back until safe\r\n");
+    printf("[0.0] slow back until safe\r\n");
     car_back();
 
     while (!TimeUp()) {
         if (OnDeskStable()) {
-            printf("[0.0] back safe, extra\r\n");
-            SleepUntil(BACK_EXTRA_US);
             break;
         }
         if ((hi_get_us() - t0) >= BACK_MAX_US) {
             printf("[0.0] back timeout\r\n");
             break;
         }
-        usleep(POLL_US);
+        usleep(POLL_US * 2);
         car_back();
     }
 
     car_stop();
+    SleepUntil(STOP_GAP_US);
+
+    printf("[0.0] slow back extra\r\n");
+    extra0 = hi_get_us();
+    car_back();
+    while (!TimeUp() && (hi_get_us() - extra0) < BACK_EXTRA_US) {
+        if (ReadCliffRaw()) {
+            printf("[0.0] back extra abort\r\n");
+            break;
+        }
+        usleep(POLL_US * 2);
+        car_back();
+    }
+    car_stop();
+    SleepUntil(STOP_GAP_US);
+    printf("[0.0] back done -> turn next\r\n");
+}
+
+/* 原地右转：左轮正转、右轮反转，持续 TURN_US */
+static void TurnRight90(void)
+{
+    EdgeStateReset();
+    printf("[0.0] spin right in-place\r\n");
+    car_spin_right();
+    SleepUntil(TURN_US);
+    car_stop();
+    SleepUntil(STOP_GAP_US);
+    printf("[0.0] turn done\r\n");
+}
+
+static void ForwardUntilEdge(void)
+{
+    EdgeStateReset();
+    printf("[0.0] forward\r\n");
+    car_forward();
+
+    while (!TimeUp()) {
+        if (ReadCliffRaw()) {
+            car_stop();
+            car_stop();
+            printf("[0.0] edge! STOP HOLD\r\n");
+            StopHoldAtEdge();
+            return;
+        }
+        car_forward();
+        if (ReadCliffRaw()) {
+            car_stop();
+            car_stop();
+            printf("[0.0] edge! STOP HOLD\r\n");
+            StopHoldAtEdge();
+            return;
+        }
+        hi_udelay(POLL_US);
+    }
+}
+
+
+static int WaitUntilOnDesk(void)
+{
+    unsigned long t0 = hi_get_us();
+
+    EdgeStateReset();
+    car_stop();
+    printf("[0.0] wait on desk\r\n");
+
+    while (!TimeUp()) {
+        if (OnDeskStable()) {
+            printf("[0.0] on desk ok\r\n");
+            return 1;
+        }
+        if ((hi_get_us() - t0) >= WAIT_DESK_MAX_US) {
+            printf("[0.0] wait desk timeout\r\n");
+            return 0;
+        }
+        car_stop();
+        usleep(POLL_US);
+    }
+    return 0;
 }
 
 static void HwInit(void)
@@ -218,54 +300,37 @@ static void HwInit(void)
     UartInit(WIFI_IOT_UART_IDX_2, &uart_attr2, NULL);
 }
 
-static void car_emergency_back(void)
-{
-    stm32motor_control(-EMERGENCY_BACK_SPD, -EMERGENCY_BACK_SPD);
-}
-
 static void DeskEdgeTask(void)
 {
-    usleep(500 * 1000); /* 等 STM32 就绪 */
+    usleep(500 * 1000);
     g_t0 = hi_get_us();
-    printf("[0.0] desk edge start, run %u s\r\n", (unsigned)(RUN_TOTAL_US / 1000000U));
+    printf("[0.0] desk 60x60 start, run %u s\r\n", (unsigned)(RUN_TOTAL_US / 1000000U));
 
-    while (!TimeUp()) {
-        printf("[0.0] forward\r\n");
-        EdgeStateReset();
-        car_forward();
-
-        /* 原始电平一次悬空就停，尽快刹住 */
-        while (!TimeUp()) {
-            if (ReadCliffRaw()) {
-                car_stop();
-                car_stop();
-                printf("[0.0] edge! emergency back\r\n");
-                car_emergency_back();
-                SleepUntil(EMERGENCY_BACK_US);
-                car_stop();
-                break;
-            }
-            usleep(POLL_US);
-            car_forward();
+    if (!WaitUntilOnDesk()) {
+        printf("[0.0] not on desk, stop\r\n");
+        while (1) {
+            car_stop();
+            usleep(500 * 1000);
         }
+    }
 
+    /*
+     * 固定顺序，不可跳过转弯：
+     *   前进 → 遇边停 → 倒车 → 右转 → 确认安全 → 再前进
+     */
+    while (!TimeUp()) {
+        ForwardUntilEdge();
         if (TimeUp()) {
             break;
         }
 
         BackOffEdge();
-        SleepUntil(STOP_GAP_US);
         if (TimeUp()) {
             break;
         }
 
-        printf("[0.0] turn right\r\n");
-        EdgeStateReset();
-        car_spin_right();
-        SleepUntil(TURN_US);
-        car_stop();
-        SleepUntil(STOP_GAP_US);
-        EdgeStateReset();
+        TurnRight90();
+        WaitUntilOnDesk();
     }
 
     car_stop();
