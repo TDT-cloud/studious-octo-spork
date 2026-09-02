@@ -69,7 +69,7 @@
 /* 高优先级(不得小于3)，尽快释放系统app_main栈内存 */
 #define APP_DEMO_RELEASE_MEM_TASK_PRIO 0x3
 
-#define APP_INIT_EVENT_NUM  4
+#define APP_INIT_EVENT_NUM  7
 #define APP_INIT_VAP_NUM    2
 #ifdef CONFIG_MESH_SUPPORT
 #define APP_INIT_USR_NUM    6
