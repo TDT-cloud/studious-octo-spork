@@ -9,14 +9,12 @@
 #include "hi_time.h"
 
 /*
- * 0.2 地面避障 + 黑胶带围栏
+ * 0.2 超声避障 + 黑胶带围栏
  *
- * 上午超声避障（主流程，DriveTask 串行状态机）：
- *   摆头扫左/中/右 → ≤WALL_STOP_CM → 停 → 倒 → 转 → 确认清空 → 再直行
- *
- * 黑胶带 + 超声避障（框内框外同一套逻辑）
- *   前进 → 压黑线/遇墙 → 停 → 短退或小退 → 转 → 再走
- * 线程：SensorTask(红外1ms + 超声200ms) / ServoTask / DriveTask
+ * 对齐能跑通的单线程策略：
+ *   - 黑边：高电平为边缘（与同事 IR_EDGE_VALUE=1 一致）
+ *   - 直行舵机居中只测前方；遇障停住后再左右扫选方向
+ *   - 黑边 / 超声同一状态机，避障转弯时持续看红外
  */
 
 #define PIN_TRIG          WIFI_IOT_IO_NAME_GPIO_7
@@ -24,111 +22,77 @@
 #define PIN_SG90          WIFI_IOT_IO_NAME_GPIO_2
 #define PIN_TCRT_L        WIFI_IOT_IO_NAME_GPIO_13
 #define PIN_TCRT_R        WIFI_IOT_IO_NAME_GPIO_14
+
 #define HCSR_TIMEOUT_US   30000U
-
-/* ---------- 超声避障（上午参数） ---------- */
+#define INVALID_DIST      (-1.0f)
 #define WALL_STOP_CM      20.0f
-#define WALL_SAFE_CM      30.0f
-#define SAFE_CONFIRM_CNT  3
 
-#define RUN_TOTAL_US      (30U * 1000U * 1000U)
-#define POLL_US           (20U * 1000U)
-#define STOP_HOLD_US      (400U * 1000U)
-#define BACK_US           (700U * 1000U)
-#define WAIT_CLEAR_MAX_US (2000U * 1000U)
-#define TURN_US           (450U * 1000U)
-#define STOP_GAP_US       (150U * 1000U)
+/* 黑边 = 高电平（同事 IR_EDGE_VALUE = HI_GPIO_VALUE1） */
+#define IR_EDGE_VALUE     WIFI_IOT_GPIO_VALUE1
 
-#define DRIVE_SPD         127                   /* 原速减半 */
-#define DRIVE_TRIM        11                    /* 纠偏同比缩小 */
+#define SG90_PERIOD_US    20000U
+#define SG90_LEFT_US      2400U
+#define SG90_CENTER_US    1650U
+#define SG90_RIGHT_US     900U
+#define SG90_STEP_US      40U
+#define SG90_SETTLE       6
+
+#define START_SPD         150
+#define CRUISE_SPD        130
+#define BACK_SPD          150
+#define TURN_SPD          130
+#define TURN_FAST_SPD     150
+#define TURN_SLOW_SPD     (-50)
+#define MOTOR_SPD_MAX     150
 #define SWAP_LR           1
-#define TURN_SPD          127
-#define MOTOR_SPD_MAX     255
 
-#define SERVO_LEFT        45
-#define SERVO_CENTER      90
-#define SERVO_RIGHT       135
-#define SERVO_PULSES      15
-#define SERVO_HOLD_US     (500U * 1000U)
+#define SAMPLE_MS         50
+#define BRAKE_MS          150
+#define EDGE_BACK_MS      500
+#define EDGE_TURN_MS      600
+#define EDGE_SAFE_MS      200
+#define START_BOOST_MS    50
+#define WALL_BACK_MS      100
+#define WALL_TURN_SLICE_MS 500
+#define WALL_TURN_MAX_MS  900
+#define SERVO_SETTLE_MS   80
+#define RUN_TOTAL_US      (30U * 1000U * 1000U)
 
-/*
- * 黑胶带（统一规则）：上电白地校准 → 任一侧黑连续 BLACK_CONFIRM_CNT ms → 停车
- */
-#define BLACK_IS_LOW         1
-#define BLACK_CONFIRM_CNT    1
-#define BLACK_RELEASE_CNT    3
-#define IR_BOOT_WHITE_CNT    50
-#define IR_POLL_US           (1000U)
-#define ULTRA_POLL_US        (200U * 1000U)
-#define FWD_POLL_US          (2U * 1000U)       /* 2ms 直接读红外 */
-#define BLACK_BACK_US        (150U * 1000U)
-#define BLACK_BACK_MIN_US    (50U * 1000U)
-#define BLACK_TURN_US        (280U * 1000U)
-#define WALL_FWD_CONFIRM     2
+#define OS_TICK_MS        10
+#define TASK_STACK        (1024 * 6)
+#define TASK_PRIO         25
 
-#define PRIO_SENSOR        29
-#define PRIO_DRIVE         27
-#define PRIO_SERVO         24
+typedef enum {
+    ST_FORWARD = 0,
+    ST_BRAKE,
+    ST_BACKWARD,
+    ST_EDGE_TURN,
+} CarState;
 
-#define HIT_NONE           0
-#define HIT_WALL           1
-#define HIT_BLACK          2
+typedef enum {
+    TURN_RIGHT = 0,
+    TURN_LEFT,
+} TurnDir;
 
 uint8_t uart_sendbuf[20];
 
 static unsigned long g_t0;
-static osMutexId_t g_stateMtx;
 static osMutexId_t g_uartMtx;
-
-typedef struct {
-    float distCm;
-    uint8_t servoAngle;
-    int servoBusy;
-    int scanEnable;
-    int tapeHit;
-    int wallNear;
-    int fenceArmed;
-    int leftBlack;
-    int rightBlack;
-    int escaping;
-    int done;
-} SharedState;
-
-static SharedState g_st;
+static unsigned int g_servoDutyUs = SG90_CENTER_US;
 
 static int TimeUp(void)
 {
     return (hi_get_us() - g_t0) >= RUN_TOTAL_US;
 }
 
-static void SleepUntil(unsigned long us)
+static void DelayMs(unsigned int ms)
 {
-    unsigned long start = hi_get_us();
-
-    while ((hi_get_us() - start) < us) {
-        if (TimeUp()) {
-            return;
-        }
-        usleep(10 * 1000);
-    }
-}
-
-static void StateLock(void)
-{
-    if (g_stateMtx) {
-        osMutexAcquire(g_stateMtx, osWaitForever);
-    }
-}
-
-static void StateUnlock(void)
-{
-    if (g_stateMtx) {
-        osMutexRelease(g_stateMtx);
-    }
+    unsigned int ticks = (ms + OS_TICK_MS - 1) / OS_TICK_MS;
+    osDelay(ticks == 0 ? 1 : ticks);
 }
 
 /* ---------- 电机 ---------- */
-void stm32motor_control(int motorA, int motorB)
+static void stm32motor_control(int motorA, int motorB)
 {
     uint8_t A_dir = 0;
     uint8_t B_dir = 0;
@@ -172,647 +136,359 @@ void stm32motor_control(int motorA, int motorB)
     }
 }
 
-static void GetDriveSpeeds(int spd, int *left, int *right)
+static void CarForwardStart(void)
 {
-    *right = spd;
-    *left = spd - DRIVE_TRIM;
-    if (*left < 40) {
-        *left = 40;
-    }
+    stm32motor_control(START_SPD, START_SPD);
 }
 
-static void car_forward_spd(int spd)
+static void CarForward(void)
 {
-    int left;
-    int right;
-
-    GetDriveSpeeds(spd, &left, &right);
-    stm32motor_control(left, right);
+    stm32motor_control(CRUISE_SPD, CRUISE_SPD);
 }
 
-static void car_forward(void)
+static void CarBackward(void)
 {
-    car_forward_spd(DRIVE_SPD);
+    stm32motor_control(-BACK_SPD, -BACK_SPD);
 }
 
-static void car_back_spd(int spd)
+static void CarTurnLeft(void)
 {
-    int left;
-    int right;
-
-    GetDriveSpeeds(spd, &left, &right);
-    stm32motor_control(-left, -right);
+    stm32motor_control(-TURN_SPD, TURN_SPD);
 }
 
-static void car_back(void)
-{
-    car_back_spd(DRIVE_SPD);
-}
-
-static void car_spin_right(void)
+static void CarTurnRight(void)
 {
     stm32motor_control(TURN_SPD, -TURN_SPD);
 }
 
-static void car_stop(void)
+static void CarObstacleTurnRight(void)
+{
+    stm32motor_control(TURN_FAST_SPD, TURN_SLOW_SPD);
+}
+
+static void CarStop(void)
 {
     stm32motor_control(0, 0);
 }
 
-/* ---------- SG90 ---------- */
+/* ---------- SG90：仅避障时摆头 ---------- */
 static void ServoPulse(unsigned int dutyUs)
 {
     GpioSetOutputVal(PIN_SG90, WIFI_IOT_GPIO_VALUE1);
     hi_udelay(dutyUs);
     GpioSetOutputVal(PIN_SG90, WIFI_IOT_GPIO_VALUE0);
-    hi_udelay(20000 - dutyUs);
+    hi_udelay(SG90_PERIOD_US - dutyUs);
 }
 
-static void ServoGoto(uint8_t angle)
+static void ServoMoveTo(unsigned int targetDutyUs)
 {
-    unsigned int duty = 1500;
     int i;
 
-    if (angle <= 0) {
-        duty = 500;
-    } else if (angle <= 45) {
-        duty = 1000;
-    } else if (angle <= 90) {
-        duty = 1500;
-    } else if (angle <= 135) {
-        duty = 2000;
-    } else {
-        duty = 2500;
+    while (g_servoDutyUs != targetDutyUs) {
+        if (g_servoDutyUs < targetDutyUs) {
+            unsigned int next = g_servoDutyUs + SG90_STEP_US;
+            g_servoDutyUs = (next > targetDutyUs) ? targetDutyUs : next;
+        } else {
+            unsigned int next = g_servoDutyUs - SG90_STEP_US;
+            g_servoDutyUs = (next < targetDutyUs) ? targetDutyUs : next;
+        }
+        ServoPulse(g_servoDutyUs);
     }
-
-    for (i = 0; i < SERVO_PULSES; i++) {
-        ServoPulse(duty);
+    for (i = 0; i < SG90_SETTLE; i++) {
+        ServoPulse(targetDutyUs);
     }
-
-    StateLock();
-    g_st.servoAngle = angle;
-    StateUnlock();
 }
 
 static void ServoCenter(void)
 {
-    ServoGoto(SERVO_CENTER);
+    ServoMoveTo(SG90_CENTER_US);
 }
 
 /* ---------- HC-SR04 ---------- */
-static float ReadDistanceCm(void)
+static unsigned int WaitEcho(WifiIotGpioValue expect, unsigned int timeoutUs)
 {
     WifiIotGpioValue value = WIFI_IOT_GPIO_VALUE0;
-    unsigned long start_time = 0;
-    unsigned long time = 0;
-    unsigned long wait_start = 0;
-    unsigned int flag = 0;
+    unsigned int start = hi_get_us();
+
+    while ((unsigned int)(hi_get_us() - start) < timeoutUs) {
+        GpioGetInputVal(PIN_ECHO, &value);
+        if (value == expect) {
+            return hi_get_us();
+        }
+    }
+    return 0;
+}
+
+static float ReadDistanceCm(void)
+{
+    unsigned int t0;
+    unsigned int t1;
+    unsigned int echo;
 
     GpioSetOutputVal(PIN_TRIG, WIFI_IOT_GPIO_VALUE1);
     hi_udelay(20);
     GpioSetOutputVal(PIN_TRIG, WIFI_IOT_GPIO_VALUE0);
 
-    wait_start = hi_get_us();
-    while (1) {
-        if ((hi_get_us() - wait_start) > HCSR_TIMEOUT_US) {
-            return -1.0f;
+    t0 = WaitEcho(WIFI_IOT_GPIO_VALUE1, HCSR_TIMEOUT_US);
+    if (t0 == 0) {
+        return INVALID_DIST;
+    }
+    t1 = WaitEcho(WIFI_IOT_GPIO_VALUE0, HCSR_TIMEOUT_US);
+    if (t1 == 0 || t1 <= t0) {
+        return INVALID_DIST;
+    }
+    echo = t1 - t0;
+    return (float)echo * 0.034f / 2.0f;
+}
+
+/* ---------- 红外：高电平 = 黑边 ---------- */
+typedef struct {
+    WifiIotGpioValue left;
+    WifiIotGpioValue right;
+} IrState;
+
+static IrState ReadIr(void)
+{
+    IrState s;
+
+    GpioGetInputVal(PIN_TCRT_L, &s.left);
+    GpioGetInputVal(PIN_TCRT_R, &s.right);
+    return s;
+}
+
+static int IsEdge(const IrState *s)
+{
+    return (s->left == IR_EDGE_VALUE || s->right == IR_EDGE_VALUE);
+}
+
+static int IsSafe(const IrState *s)
+{
+    return (s->left != IR_EDGE_VALUE && s->right != IR_EDGE_VALUE);
+}
+
+static TurnDir EdgeTurnDir(const IrState *s)
+{
+    if (s->left == IR_EDGE_VALUE && s->right != IR_EDGE_VALUE) {
+        return TURN_RIGHT;
+    }
+    if (s->right == IR_EDGE_VALUE && s->left != IR_EDGE_VALUE) {
+        return TURN_LEFT;
+    }
+    return TURN_RIGHT;
+}
+
+/* ---------- 超声避障：停 → 扫左右 → 短退 → 转（转时看黑边） ---------- */
+static void AvoidObstacle(void)
+{
+    unsigned int turnTime = 0;
+    TurnDir dir = TURN_RIGHT;
+    float leftD;
+    float rightD;
+
+    printf("[0.2] === WALL avoid ===\r\n");
+    CarStop();
+    DelayMs(100);
+
+    ServoMoveTo(SG90_LEFT_US);
+    DelayMs(SERVO_SETTLE_MS);
+    leftD = ReadDistanceCm();
+
+    ServoMoveTo(SG90_RIGHT_US);
+    DelayMs(SERVO_SETTLE_MS);
+    rightD = ReadDistanceCm();
+
+    ServoCenter();
+    DelayMs(SERVO_SETTLE_MS);
+
+    if (leftD > rightD) {
+        dir = TURN_LEFT;
+    }
+    printf("[0.2] scan L=%.1f R=%.1f turn=%s\r\n",
+           leftD, rightD, (dir == TURN_LEFT) ? "L" : "R");
+
+    CarBackward();
+    DelayMs(WALL_BACK_MS);
+    CarStop();
+    DelayMs(60);
+
+    while (turnTime < WALL_TURN_MAX_MS) {
+        float d;
+        IrState ir = ReadIr();
+
+        if (IsEdge(&ir)) {
+            CarStop();
+            printf("[0.2] wall-turn aborted by tape L=%u R=%u\r\n",
+                   (unsigned)ir.left, (unsigned)ir.right);
+            return;
         }
-        GpioGetInputVal(PIN_ECHO, &value);
-        if (value == WIFI_IOT_GPIO_VALUE1 && flag == 0) {
-            start_time = hi_get_us();
-            flag = 1;
+
+        if (dir == TURN_LEFT) {
+            CarTurnLeft();
+        } else {
+            CarObstacleTurnRight();
         }
-        if (value == WIFI_IOT_GPIO_VALUE0 && flag == 1) {
-            time = hi_get_us() - start_time;
+        DelayMs(WALL_TURN_SLICE_MS);
+        turnTime += WALL_TURN_SLICE_MS;
+
+        CarStop();
+        DelayMs(80);
+
+        d = ReadDistanceCm();
+        printf("[0.2] turn check d=%.1f\r\n", d);
+        if (d > WALL_STOP_CM) {
+            printf("[0.2] wall clear\r\n");
             break;
         }
     }
-    return time * 0.034f / 2;
-}
 
-/* ---------- 红外黑线 ---------- */
-static int IsBlackLevel(WifiIotGpioValue v)
-{
-#if BLACK_IS_LOW
-    return (v == WIFI_IOT_GPIO_VALUE0);
-#else
-    return (v == WIFI_IOT_GPIO_VALUE1);
-#endif
-}
-
-static int IsBlackPair(int lb, int rb)
-{
-    return lb && rb;
-}
-
-static int IsWhitePair(int lb, int rb)
-{
-    return !lb && !rb;
-}
-
-static int ReadBlackSensors(int *lb, int *rb)
-{
-    WifiIotGpioValue left;
-    WifiIotGpioValue right;
-
-    GpioGetInputVal(PIN_TCRT_L, &left);
-    GpioGetInputVal(PIN_TCRT_R, &right);
-    *lb = IsBlackLevel(left);
-    *rb = IsBlackLevel(right);
-    return IsBlackPair(*lb, *rb);
-}
-
-static int IsTapeRaw(int lb, int rb)
-{
-    return (lb || rb);
-}
-
-static int TapeGpioHit(void)
-{
-    WifiIotGpioValue l;
-    WifiIotGpioValue r;
-
-    GpioGetInputVal(PIN_TCRT_L, &l);
-    GpioGetInputVal(PIN_TCRT_R, &r);
-
-#if BLACK_IS_LOW
-    /* TCRT5000 标准：低电平=压黑线 */
-    return (l == WIFI_IOT_GPIO_VALUE0 || r == WIFI_IOT_GPIO_VALUE0);
-#else
-    return (l == WIFI_IOT_GPIO_VALUE1 || r == WIFI_IOT_GPIO_VALUE1);
-#endif
-}
-
-static int TapeHitLive(void)
-{
-    int hit;
-
-    StateLock();
-    hit = g_st.tapeHit;
-    StateUnlock();
-    return hit;
-}
-
-static int WallNearLive(void)
-{
-    int near;
-
-    StateLock();
-    near = g_st.wallNear;
-    StateUnlock();
-    return near;
-}
-
-static int WallNearCenter(void)
-{
-    float d;
-    uint8_t ang;
-
-    StateLock();
-    d = g_st.distCm;
-    ang = g_st.servoAngle;
-    StateUnlock();
-
-    /* 仅正前方测距判墙，避免摆头扫到地面误触发 */
-    if (ang != SERVO_CENTER) {
-        return 0;
-    }
-    return (d >= 0.0f && d <= WALL_STOP_CM);
-}
-
-/* ==================== 传感线程：红外 1ms + 超声 200ms ==================== */
-
-static void PollInfrared(int *armed, int *tape_hit,
-                         int *confirm, int *release, int *boot_white)
-{
-    int lb;
-    int rb;
-
-    ReadBlackSensors(&lb, &rb);
-
-    if (IsWhitePair(lb, rb)) {
-        (*boot_white)++;
-        if (*boot_white >= IR_BOOT_WHITE_CNT) {
-            *armed = 1;
-        }
-    }
-
-    if (TapeGpioHit() || IsTapeRaw(lb, rb)) {
-        *release = 0;
-        if (*confirm < BLACK_CONFIRM_CNT) {
-            (*confirm)++;
-        }
-        if (*confirm >= BLACK_CONFIRM_CNT) {
-            *tape_hit = 1;
-        }
-    } else {
-        *confirm = 0;
-        (*release)++;
-        if (*release >= BLACK_RELEASE_CNT) {
-            *tape_hit = 0;
-        }
-    }
-
-    StateLock();
-    g_st.leftBlack = lb;
-    g_st.rightBlack = rb;
-    g_st.tapeHit = *tape_hit;
-    g_st.fenceArmed = *armed;
-    StateUnlock();
-}
-
-static void PollUltrasonic(unsigned long *last_print)
-{
-    int busy;
-    float d;
-    uint8_t ang;
-    const char *dir;
-
-    StateLock();
-    busy = g_st.servoBusy;
-    ang = g_st.servoAngle;
-    StateUnlock();
-
-    if (busy) {
-        return;
-    }
-
-    d = ReadDistanceCm();
-
-    StateLock();
-    g_st.distCm = d;
-    if (ang == SERVO_CENTER && d >= 0.0f && d <= WALL_STOP_CM) {
-        g_st.wallNear = 1;
-    } else if (d > WALL_STOP_CM || d < 0.0f) {
-        g_st.wallNear = 0;
-    }
-    StateUnlock();
-
-    if ((hi_get_us() - *last_print) >= (500U * 1000U)) {
-        *last_print = hi_get_us();
-        if (ang == SERVO_LEFT) {
-            dir = "L";
-        } else if (ang == SERVO_RIGHT) {
-            dir = "R";
-        } else {
-            dir = "C";
-        }
-        if (d < 0) {
-            printf("[0.2] ultra %s timeout\r\n", dir);
-        } else {
-            printf("[0.2] ultra %s d=%.1f cm\r\n", dir, d);
-        }
-    }
-}
-
-static void SensorTask(void *arg)
-{
-    int confirm = 0;
-    int release = 0;
-    int boot_white = 0;
-    int armed = 0;
-    int tape_hit = 0;
-    unsigned long last_ir_print = 0;
-    unsigned long last_ultra = 0;
-    unsigned long last_ultra_print = 0;
-
-    (void)arg;
-    while (1) {
-        int done;
-        unsigned long now;
-
-        StateLock();
-        done = g_st.done;
-        StateUnlock();
-
-        if (done) {
-            while (1) {
-                usleep(500 * 1000);
-            }
-        }
-
-        PollInfrared(&armed, &tape_hit, &confirm, &release, &boot_white);
-
-        if ((hi_get_us() - last_ir_print) >= (500U * 1000U)) {
-            int lb;
-            int rb;
-            StateLock();
-            lb = g_st.leftBlack;
-            rb = g_st.rightBlack;
-            StateUnlock();
-            last_ir_print = hi_get_us();
-            printf("[0.2] ir L%d R%d arm%d hit%d\r\n", lb, rb, armed, tape_hit);
-        }
-
-        now = hi_get_us();
-        if ((now - last_ultra) >= ULTRA_POLL_US) {
-            PollUltrasonic(&last_ultra_print);
-            last_ultra = now;
-        }
-
-        usleep(IR_POLL_US);
-    }
-}
-
-static void ServoTask(void *arg)
-{
-    static const uint8_t scan_angles[] = {
-        SERVO_CENTER, SERVO_LEFT, SERVO_CENTER, SERVO_RIGHT
-    };
-    unsigned int step = 0;
-
-    (void)arg;
-    ServoCenter();
-
-    while (1) {
-        int enable;
-        int done;
-
-        StateLock();
-        enable = g_st.scanEnable;
-        done = g_st.done;
-        StateUnlock();
-
-        if (done) {
-            ServoCenter();
-            while (1) {
-                usleep(500 * 1000);
-            }
-        }
-
-        if (!enable) {
-            StateLock();
-            g_st.servoBusy = 1;
-            StateUnlock();
-            ServoCenter();
-            StateLock();
-            g_st.servoBusy = 0;
-            StateUnlock();
-            usleep(50 * 1000);
-            continue;
-        }
-
-        {
-            uint8_t ang = scan_angles[step % 4];
-            unsigned long hold0;
-
-            step++;
-            StateLock();
-            g_st.servoBusy = 1;
-            StateUnlock();
-            ServoGoto(ang);
-            StateLock();
-            g_st.servoBusy = 0;
-            StateUnlock();
-
-            hold0 = hi_get_us();
-            while ((hi_get_us() - hold0) < SERVO_HOLD_US) {
-                StateLock();
-                enable = g_st.scanEnable;
-                done = g_st.done;
-                StateUnlock();
-                if (!enable || done) {
-                    break;
-                }
-                usleep(20 * 1000);
-            }
-        }
-    }
-}
-
-/* ==================== 运动 ==================== */
-
-static void SetEscaping(int on)
-{
-    StateLock();
-    g_st.escaping = on;
-    g_st.scanEnable = on ? 0 : 1;
-    StateUnlock();
-}
-
-static int WallClearStable(int *safe_hit)
-{
-    float d;
-
-    StateLock();
-    d = g_st.distCm;
-    StateUnlock();
-
-    if (d < 0 || d <= WALL_SAFE_CM) {
-        *safe_hit = 0;
-    } else {
-        (*safe_hit)++;
-    }
-    return (*safe_hit >= SAFE_CONFIRM_CNT);
-}
-
-static void StopHold(void)
-{
-    unsigned long t0 = hi_get_us();
-
-    while ((hi_get_us() - t0) < STOP_HOLD_US) {
-        car_stop();
-        usleep(POLL_US);
-    }
-}
-
-static void BackFor(unsigned long us, void (*back_fn)(void))
-{
-    unsigned long t0 = hi_get_us();
-
-    printf("[0.2] BACK %u ms\r\n", (unsigned)(us / 1000U));
-    while ((hi_get_us() - t0) < us) {
-        back_fn();
-        usleep(20 * 1000);
-    }
-    car_stop();
-    SleepUntil(STOP_GAP_US);
-}
-
-static void TurnFor(unsigned long us)
-{
-    unsigned long t0 = hi_get_us();
-
-    while ((hi_get_us() - t0) < us) {
-        car_spin_right();
-        usleep(20 * 1000);
-    }
-    car_stop();
-    SleepUntil(STOP_GAP_US);
-}
-
-/* 上午超声避障整段 */
-static void AvoidWall(void)
-{
-    printf("[0.2] === WALL avoid ===\r\n");
-    car_stop();
-    StopHold();
-    ServoCenter();
-    BackFor(BACK_US, car_back);
-    TurnFor(TURN_US);
+    CarStop();
+    DelayMs(80);
     printf("[0.2] === WALL done ===\r\n");
 }
 
-static int WaitUntilWallClear(void)
-{
-    unsigned long t0 = hi_get_us();
-    int safe_hit = 0;
-
-    ServoCenter();
-    car_stop();
-    printf("[0.2] wait wall clear\r\n");
-
-    while (!TimeUp()) {
-        if (WallClearStable(&safe_hit)) {
-            printf("[0.2] clear ok\r\n");
-            return 1;
-        }
-        if ((hi_get_us() - t0) >= WAIT_CLEAR_MAX_US) {
-            printf("[0.2] wait clear timeout\r\n");
-            return 0;
-        }
-        car_stop();
-        usleep(POLL_US);
-    }
-    return 0;
-}
-
-/* 黑胶带：短退 + 小转 */
-static void AvoidBlackTape(void)
-{
-    unsigned long t0;
-
-    printf("[0.2] === TAPE avoid ===\r\n");
-    car_stop();
-    StopHold();
-
-    StateLock();
-    g_st.tapeHit = 0;
-    StateUnlock();
-
-    t0 = hi_get_us();
-    while ((hi_get_us() - t0) < BLACK_BACK_US) {
-        if (!TapeGpioHit() && (hi_get_us() - t0) > BLACK_BACK_MIN_US) {
-            printf("[0.2] tape back clear\r\n");
-            break;
-        }
-        car_back();
-        usleep(10 * 1000);
-    }
-    car_stop();
-    SleepUntil(STOP_GAP_US);
-
-    printf("[0.2] tape turn\r\n");
-    TurnFor(BLACK_TURN_US);
-    printf("[0.2] === TAPE done ===\r\n");
-}
-static int ForwardUntilHit(void)
-{
-    float d;
-    unsigned long last_print = 0;
-    int wall_confirm = 0;
-    int lb;
-    int rb;
-
-    printf("[0.2] forward spd=%d\r\n", DRIVE_SPD);
-    car_forward();
-    ServoCenter();
-
-    while (!TimeUp()) {
-        /* 驱动直接读 GPIO，不依赖 armed / 线程延迟 */
-        if (TapeGpioHit() || TapeHitLive()) {
-            car_stop();
-            car_stop();
-            ReadBlackSensors(&lb, &rb);
-            printf("[0.2] tape STOP gpio L%d R%d\r\n", lb, rb);
-            return HIT_BLACK;
-        }
-
-        if (WallNearLive() || WallNearCenter()) {
-            wall_confirm++;
-            if (wall_confirm >= WALL_FWD_CONFIRM) {
-                car_stop();
-                printf("[0.2] wall STOP\r\n");
-                StateLock();
-                g_st.wallNear = 0;
-                StateUnlock();
-                return HIT_WALL;
-            }
-        } else {
-            wall_confirm = 0;
-        }
-        car_forward();
-
-        if ((hi_get_us() - last_print) >= (250U * 1000U)) {
-            last_print = hi_get_us();
-            StateLock();
-            d = g_st.distCm;
-            StateUnlock();
-            if (d < 0) {
-                printf("[0.2] dist timeout\r\n");
-            } else {
-                printf("[0.2] dist=%.1f cm\r\n", d);
-            }
-        }
-
-        usleep(FWD_POLL_US);
-    }
-
-    ServoCenter();
-    return HIT_NONE;
-}
+/* ---------- 主状态机 ---------- */
 static void DriveTask(void *arg)
 {
+    CarState state = ST_FORWARD;
+    TurnDir turnDir = TURN_RIGHT;
+    unsigned int elapsedMs = 0;
+    unsigned int safeMs = 0;
+    unsigned int forwardMs = 0;
+    unsigned int reportMs = 0;
+    IrState lastIr = { WIFI_IOT_GPIO_VALUE0, WIFI_IOT_GPIO_VALUE0 };
+
     (void)arg;
-    usleep(300 * 1000);
+    DelayMs(300);
     g_t0 = hi_get_us();
 
-    StateLock();
-    g_st.scanEnable = 1;
-    g_st.distCm = -1.0f;
-    g_st.fenceArmed = 1;
-    StateUnlock();
-
     ServoCenter();
-    printf("[0.2] start spd=%d, tape=gpio direct\r\n", DRIVE_SPD);
+    printf("[0.2] start cruise=%d edge=HIGH sample=%dms\r\n", CRUISE_SPD, SAMPLE_MS);
+    CarForwardStart();
 
     while (!TimeUp()) {
-        int hit;
+        IrState ir = ReadIr();
+        float dist = INVALID_DIST;
 
-        SetEscaping(0);
-        hit = ForwardUntilHit();
+        reportMs += SAMPLE_MS;
 
-        if (hit == HIT_NONE) {
-            break;
+        if (ir.left != lastIr.left || ir.right != lastIr.right) {
+            printf("[0.2] ir L=%u R=%u\r\n", (unsigned)ir.left, (unsigned)ir.right);
+        }
+        lastIr = ir;
+
+        /* 直行时优先处理黑边 */
+        if (IsEdge(&ir) && state == ST_FORWARD) {
+            printf("[0.2] === TAPE hit, brake ===\r\n");
+            CarStop();
+            turnDir = EdgeTurnDir(&ir);
+            state = ST_BRAKE;
+            elapsedMs = 0;
+            safeMs = 0;
         }
 
-        SetEscaping(1);
-
-        if (hit == HIT_BLACK) {
-            AvoidBlackTape();
-            StateLock();
-            g_st.tapeHit = 0;
-            StateUnlock();
-        } else if (hit == HIT_WALL) {            AvoidWall();
-            if (!TimeUp()) {
-                WaitUntilWallClear();
-            }
+        if (state == ST_FORWARD) {
+            dist = ReadDistanceCm();
         }
 
-        SetEscaping(0);
+        if (reportMs >= 1000) {
+            reportMs = 0;
+            printf("[0.2] run ir L=%u R=%u d=%.1f st=%d\r\n",
+                   (unsigned)ir.left, (unsigned)ir.right, dist, (int)state);
+        }
+
+        switch (state) {
+            case ST_FORWARD:
+                if (dist > 0.0f && dist <= WALL_STOP_CM) {
+                    printf("[0.2] wall d=%.1f\r\n", dist);
+                    AvoidObstacle();
+                    /* 避障中若压到胶带已停车返回，交给下一轮红外处理 */
+                    forwardMs = 0;
+                    ir = ReadIr();
+                    if (IsEdge(&ir)) {
+                        CarStop();
+                        turnDir = EdgeTurnDir(&ir);
+                        state = ST_BRAKE;
+                        elapsedMs = 0;
+                        safeMs = 0;
+                    }
+                } else {
+                    forwardMs += SAMPLE_MS;
+                    if (forwardMs < START_BOOST_MS) {
+                        CarForwardStart();
+                    } else {
+                        CarForward();
+                    }
+                }
+                break;
+
+            case ST_BRAKE:
+                CarStop();
+                elapsedMs += SAMPLE_MS;
+                if (elapsedMs >= BRAKE_MS) {
+                    printf("[0.2] tape back\r\n");
+                    CarBackward();
+                    state = ST_BACKWARD;
+                    elapsedMs = 0;
+                }
+                break;
+
+            case ST_BACKWARD:
+                CarBackward();
+                elapsedMs += SAMPLE_MS;
+                if (elapsedMs >= EDGE_BACK_MS) {
+                    printf("[0.2] tape turn %s\r\n",
+                           (turnDir == TURN_LEFT) ? "L" : "R");
+                    if (turnDir == TURN_LEFT) {
+                        CarTurnLeft();
+                    } else {
+                        CarTurnRight();
+                    }
+                    state = ST_EDGE_TURN;
+                    elapsedMs = 0;
+                    safeMs = 0;
+                }
+                break;
+
+            case ST_EDGE_TURN:
+                if (turnDir == TURN_LEFT) {
+                    CarTurnLeft();
+                } else {
+                    CarTurnRight();
+                }
+                elapsedMs += SAMPLE_MS;
+                if (IsSafe(&ir)) {
+                    safeMs += SAMPLE_MS;
+                } else {
+                    safeMs = 0;
+                }
+                if (elapsedMs >= EDGE_TURN_MS && safeMs >= EDGE_SAFE_MS) {
+                    printf("[0.2] tape done, forward\r\n");
+                    CarForwardStart();
+                    state = ST_FORWARD;
+                    elapsedMs = 0;
+                    safeMs = 0;
+                    forwardMs = 0;
+                }
+                break;
+
+            default:
+                CarStop();
+                state = ST_FORWARD;
+                elapsedMs = 0;
+                safeMs = 0;
+                forwardMs = 0;
+                break;
+        }
+
+        DelayMs(SAMPLE_MS);
     }
 
-    car_stop();
+    CarStop();
     ServoCenter();
-    StateLock();
-    g_st.done = 1;
-    g_st.scanEnable = 0;
-    StateUnlock();
     printf("[0.2] done\r\n");
-
     while (1) {
-        car_stop();
-        usleep(500 * 1000);
+        CarStop();
+        DelayMs(500);
     }
 }
 
@@ -847,54 +523,32 @@ static void HwInit(void)
         };
         UartInit(WIFI_IOT_UART_IDX_2, &uart_attr2, NULL);
     }
+
+    /* 舵机自检后回中 */
+    ServoMoveTo(SG90_LEFT_US);
+    ServoMoveTo(SG90_CENTER_US);
+    ServoMoveTo(SG90_RIGHT_US);
+    ServoCenter();
 }
 
 static void WallAvoid(void)
 {
     osThreadAttr_t attr;
 
-    g_stateMtx = osMutexNew(NULL);
     g_uartMtx = osMutexNew(NULL);
-
-    g_st.distCm = -1.0f;
-    g_st.servoAngle = SERVO_CENTER;
-    g_st.scanEnable = 0;
-    g_st.servoBusy = 0;
-    g_st.tapeHit = 0;
-    g_st.wallNear = 0;
-    g_st.fenceArmed = 0;
-    g_st.escaping = 0;
-    g_st.done = 0;
-
     HwInit();
 
+    attr.name = "DriveTask";
     attr.attr_bits = 0U;
     attr.cb_mem = NULL;
     attr.cb_size = 0U;
     attr.stack_mem = NULL;
-    attr.stack_size = 1024 * 4;
+    attr.stack_size = TASK_STACK;
+    attr.priority = TASK_PRIO;
 
-    attr.name = "SensorTask";
-    attr.priority = PRIO_SENSOR;
-    attr.stack_size = 1024 * 5;
-    if (osThreadNew((osThreadFunc_t)SensorTask, NULL, &attr) == NULL) {
-        printf("Failed SensorTask\n");
-    }
-
-    attr.name = "DriveTask";
-    attr.priority = PRIO_DRIVE;
-    attr.stack_size = 1024 * 6;
     if (osThreadNew((osThreadFunc_t)DriveTask, NULL, &attr) == NULL) {
         printf("Failed DriveTask\n");
     }
-
-    attr.name = "ServoTask";
-    attr.priority = PRIO_SERVO;
-    attr.stack_size = 1024 * 4;
-    if (osThreadNew((osThreadFunc_t)ServoTask, NULL, &attr) == NULL) {
-        printf("Failed ServoTask\n");
-    }
-
-    printf("[0.2] Sensor(1ms IR+200ms ultra)>Drive>Servo\r\n");
+    printf("[0.2] single-thread: tape(HIGH)+wall(center)\r\n");
 }
 APP_FEATURE_INIT(WallAvoid);
