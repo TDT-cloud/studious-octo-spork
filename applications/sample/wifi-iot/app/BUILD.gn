@@ -13,6 +13,7 @@ lite_component("app") {
         #"12.0_UART_Correspondence:correspondence",
         #"0.0_Desk_Edge:DeskEdge",
         #"0.1_Ble_Control:BleControl",
-        "0.2_Wall_Avoid:WallAvoid",
+        #"0.2_Wall_Avoid:WallAvoid",
+        "13.0_final:Final",
     ]
 }
